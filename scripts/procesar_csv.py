@@ -18,6 +18,9 @@ Qué hace:
   6. Descarta duplicados y agrega solo las filas nuevas.
   7. Con --reconectar revisa TODOS los CSV y arregla las portadas rotas
      (útil cuando subes portadas después de los datos).
+  8. Con --normalizar quita acentos, ñ y espacios de los nombres de las portadas
+     (actualizando los enlaces) y deja todos los CSV en UTF-8 con BOM, que es
+     como Odoo los lee correctamente.
 
 Solo usa la biblioteca estándar de Python (3.8+).
 
@@ -440,7 +443,7 @@ def escribir_csv(ruta, encabezado, filas, info):
     texto = buf.getvalue()
     if not info.get("termina_en_salto", True):
         texto = texto[: -len(info["fin_linea"])]
-    Path(ruta).write_bytes((b"\xef\xbb\xbf" if info["bom"] else b"") + texto.encode("utf-8"))
+    Path(ruta).write_bytes(b"\xef\xbb\xbf" + texto.encode("utf-8"))  # siempre UTF-8 con BOM
 
 
 def reconectar(repo, portadas, dry_run):
@@ -479,6 +482,120 @@ def reconectar(repo, portadas, dry_run):
         for r, t in pendientes[:30]:
             print(f"     - {r}: {t}")
     return bool(cambiados)
+
+
+# ------------------------------------------------- normalización del repositorio
+
+def nombre_seguro(parte):
+    """'descansoysueño.jpg' -> 'descansoysueno.jpg' ; 'Hogar, dulce.jpg' -> 'Hogar-dulce.jpg'"""
+    base, punto, ext = parte.rpartition(".") if "." in parte else (parte, "", "")
+    def limpiar(t):
+        t = unicodedata.normalize("NFKD", t)
+        t = "".join(c for c in t if not unicodedata.combining(c))
+        t = re.sub(r"[\s,;]+", "-", t)
+        t = re.sub(r"[^A-Za-z0-9._-]", "", t)
+        return re.sub(r"-{2,}", "-", t).strip("-.")
+    return (limpiar(base) or "imagen") + (punto + limpiar(ext).lower() if punto else "")
+
+
+def normalizar_portadas(repo, dry_run):
+    """Renombra carpetas y archivos de portadas/ quitando acentos, ñ y espacios.
+    Devuelve {ruta_vieja: ruta_nueva} (relativas al repo)."""
+    raiz = repo / CARPETA_PORTADAS
+    if not raiz.exists():
+        return {}
+    archivos = sorted(Path(r, f).relative_to(repo).as_posix()
+                      for r, _, fs in os.walk(raiz) for f in fs)
+    ocupadas = {a.lower() for a in archivos}
+    mapa = {}
+    for vieja in archivos:
+        partes = vieja.split("/")
+        nueva = "/".join(partes[:1] + [nombre_seguro(x) for x in partes[1:]])
+        if nueva == vieja:
+            continue
+        base, ext = os.path.splitext(nueva)
+        n = 2
+        while nueva.lower() in ocupadas:  # no pisar otra imagen
+            nueva = f"{base}-{n}{ext}"
+            n += 1
+        ocupadas.discard(vieja.lower())
+        ocupadas.add(nueva.lower())
+        mapa[vieja] = nueva
+    if mapa:
+        print("\n🔤 Portadas renombradas (sin acentos, ñ ni espacios)")
+        for v, n in mapa.items():
+            print(f"   {v}  →  {n}")
+    if not dry_run:
+        for v, n in mapa.items():
+            (repo / n).parent.mkdir(parents=True, exist_ok=True)
+            os.rename(repo / v, repo / n)
+        for r, ds, fs in sorted(os.walk(raiz), key=lambda x: -len(x[0])):  # borrar carpetas vacías
+            if r != str(raiz) and not os.listdir(r):
+                os.rmdir(r)
+    return mapa
+
+
+def aplicar_renombres(repo, mapa, portadas, dry_run):
+    """Actualiza en todos los CSV los enlaces a portadas que se renombraron."""
+    if not mapa:
+        return
+    por_nfc = {unicodedata.normalize("NFC", v): n for v, n in mapa.items()}
+    for ruta in buscar_csv_destino(repo):
+        info = info_destino(ruta)
+        i_img = idx_columna(info["encabezado"], "image", "imagen", "portada")
+        if i_img is None:
+            continue
+        n = 0
+        for f in info["filas"]:
+            if len(f) > i_img and f[i_img].strip():
+                vieja = portadas.ruta_de(f[i_img])
+                nueva = por_nfc.get(unicodedata.normalize("NFC", vieja or ""))
+                if nueva:
+                    f[i_img] = portadas.url(nueva)
+                    n += 1
+        if n:
+            print(f"   {ruta.relative_to(repo)}: {n} enlace(s) actualizados")
+            if not dry_run:
+                escribir_csv(ruta, info["encabezado"], info["filas"], info)
+
+
+def normalizar_codificacion(repo, dry_run):
+    """Deja todos los CSV en UTF-8 con BOM (Odoo y Excel los leen bien así)."""
+    convertidos = []
+    for ruta in buscar_csv_destino(repo):
+        crudo = ruta.read_bytes()
+        if not crudo.strip():
+            continue
+        try:
+            texto = crudo.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            texto = crudo.decode("cp1252", errors="replace")
+        # Quitar filas vacías (",,,,,") y columnas sin nombre que están vacías en todo el archivo
+        info = info_destino(ruta)
+        filas = list(csv.reader(io.StringIO(texto), delimiter=info["separador"]))
+        if filas:
+            enc = filas[0]
+            cuerpo = [f for f in filas[1:] if any(c.strip() for c in f)]
+            n = len(enc)
+            while n > 1 and not enc[n - 1].strip() and all(len(f) < n or not f[n - 1].strip() for f in cuerpo):
+                n -= 1
+            if n < len(enc) or len(cuerpo) < len(filas) - 1:
+                cuerpo = [f[:n] for f in cuerpo]
+                buf = io.StringIO()
+                csv.writer(buf, delimiter=info["separador"], lineterminator=info["fin_linea"]).writerows(
+                    [enc[:n]] + cuerpo)
+                texto = buf.getvalue()
+                print(f"   {ruta.relative_to(repo)}: quitadas {len(filas) - 1 - len(cuerpo)} fila(s) vacía(s)"
+                      f" y {len(enc) - n} columna(s) vacía(s)")
+        nuevo = b"\xef\xbb\xbf" + texto.encode("utf-8")
+        if nuevo != crudo:
+            convertidos.append(ruta.relative_to(repo))
+            if not dry_run:
+                ruta.write_bytes(nuevo)
+    if convertidos:
+        print("\n🔠 CSV guardados como UTF-8 con BOM (y limpios):")
+        for r in convertidos:
+            print(f"   {r}")
 
 
 # ------------------------------------------------------------------ proceso
@@ -594,13 +711,15 @@ def main():
     p.add_argument("--columna-texto", help="Columna con texto largo que puede traer comas")
     p.add_argument("--clave", help="Columna(s) que identifican un libro único, p. ej. title")
     p.add_argument("--reconectar", action="store_true", help="Arregla portadas rotas o vacías en todos los CSV")
+    p.add_argument("--normalizar", action="store_true",
+                   help="Quita acentos/ñ/espacios de los nombres de portadas y deja los CSV en UTF-8 con BOM")
     p.add_argument("--dry-run", action="store_true", help="Solo muestra lo que haría, sin escribir nada")
     p.add_argument("--mover-procesados", action="store_true", help="Mueve cada archivo a <carpeta>/procesados/")
     p.add_argument("--commit", action="store_true", help="Hace git commit de los cambios")
     p.add_argument("--push", action="store_true", help="Hace git push después del commit")
     args = p.parse_args()
-    if not args.archivos and not args.reconectar:
-        p.error("indica al menos un CSV o usa --reconectar")
+    if not args.archivos and not (args.reconectar or args.normalizar):
+        p.error("indica al menos un CSV o usa --reconectar / --normalizar")
 
     repo = Path(args.repo).resolve()
     if args.commit and not args.dry_run:
@@ -610,7 +729,12 @@ def main():
         except subprocess.CalledProcessError:
             pass
 
+    mapa = normalizar_portadas(repo, args.dry_run) if args.normalizar else {}
     portadas = Portadas(repo)
+    if mapa and args.dry_run:  # en simulación los archivos no se movieron: índice virtual
+        portadas.archivos = sorted({mapa.get(a, a) for a in portadas.archivos})
+        portadas.por_nfc = {unicodedata.normalize("NFC", a): a for a in portadas.archivos}
+    aplicar_renombres(repo, mapa, portadas, args.dry_run)
     errores = 0
     for archivo in args.archivos:
         try:
@@ -621,6 +745,8 @@ def main():
 
     if args.reconectar:
         reconectar(repo, portadas, args.dry_run)
+    if args.normalizar:
+        normalizar_codificacion(repo, args.dry_run)
 
     if args.commit and not args.dry_run:
         cambios = git(repo, "status", "--porcelain").stdout.strip()

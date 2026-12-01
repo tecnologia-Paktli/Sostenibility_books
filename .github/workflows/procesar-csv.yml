@@ -3,6 +3,7 @@
 #   - subes un CSV a entrada/   -> lo limpia, lo agrega al CSV del tema (o crea uno nuevo) y conecta portadas
 #   - subes imágenes a portadas/ -> busca en todos los CSV los libros sin portada y las conecta
 #   - lo corres a mano desde la pestaña Actions ("Run workflow")
+# Siempre: quita acentos/ñ/espacios de los nombres de portadas y deja los CSV en UTF-8 con BOM.
 name: Procesar CSV y portadas
 
 on:
@@ -36,4 +37,4 @@ jobs:
           git config user.name  "github-actions[bot]"
           git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
           python scripts/procesar_csv.py "${archivos[@]}" --repo . \
-            --clave title --reconectar --mover-procesados --commit --push
+            --clave title --normalizar --reconectar --mover-procesados --commit --push
